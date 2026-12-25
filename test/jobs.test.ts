@@ -231,3 +231,14 @@ test("written descriptions and the face detail reach the submitted graph, and ba
     assert.equal((await post({ ...SIMPLE, video: mp4(), picture: png(), ...bad })).status, 400, JSON.stringify(bad));
   }
 });
+
+test("a redo uploads the finished video next to the source and the photo, and refuses a bad part", async () => {
+  const REDO = { ...SIMPLE, mode: "redo", redo_from: "120", redo_to: "160", redo_total: "339" };
+  const finished = () => new File([mp4()], "swap.mp4", { type: "video/mp4" });
+  const response = await post({ ...REDO, video: mp4(), finished: finished(), picture: png() });
+  assert.equal(response.status, 202, await response.clone().text());
+  const { id } = await response.json();
+  assert.deepEqual(proxy.jobs.get(id)!.inputs.map((input) => proxy.assets.get(input)!.filePath).sort(), ["clip.mp4", "photo.png", "swap.mp4"]);
+  assert.equal((await post({ ...REDO, video: mp4(), picture: png() })).status, 400);
+  assert.equal((await post({ ...REDO, redo_to: "121", video: mp4(), finished: finished(), picture: png() })).status, 400);
+});

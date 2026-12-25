@@ -12,6 +12,8 @@ import { FACE_PICTURE, FACE_VIDEO, pruneFace, type FaceSettings } from "./face.t
 import { COLOR_VIDEO, pruneColor, type ColorSettings } from "./color.ts";
 import { PEOPLE_NODES, peopleRoles, pruneMontage, type Review } from "./montage.ts";
 
+import { FINISHED, redoGraph, setRedoSection, type Redo } from "./redo.ts";
+
 export type PublicJob = {
   id: string;
   status: string;
@@ -158,6 +160,19 @@ export async function submitSimple(video: StoredFile, section: Section, picture:
   setSection(graph, NODES.video, section);
   const workflow = comfy.workflows.fromJson(graph);
   workflow.setInput(NODES.video, "video", upload(comfy, video));
+  workflow.setInput(NODES.picture, "image", upload(comfy, picture));
+  return submit(comfy, workflow);
+}
+
+// finished: the video a simple swap (or an earlier redo) made from this section.
+export async function submitRedo(video: StoredFile, section: Section, finished: StoredFile, picture: StoredFile, settings: SimpleSettings, redo: Redo, model: ModelSettings) {
+  const comfy = client();
+  const graph = redoGraph(await loadGraph("simple"), settings, redo);
+  applyModel(graph, model);
+  setRedoSection(graph, section.start, redo);
+  const workflow = comfy.workflows.fromJson(graph);
+  workflow.setInput(NODES.video, "video", upload(comfy, video));
+  workflow.setInput(FINISHED, "video", upload(comfy, finished));
   workflow.setInput(NODES.picture, "image", upload(comfy, picture));
   return submit(comfy, workflow);
 }

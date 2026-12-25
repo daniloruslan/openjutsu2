@@ -1,13 +1,13 @@
 import { apiAccess, HttpError, readFormData, StoredFile } from "../../../lib/http.ts";
 import { NextResponse } from "next/server";
-import { listModels, submitAdvanced, submitColor, submitFace, submitFit, submitMask, submitMontage, submitObject, submitPeople, submitSimple } from "../../../lib/comfy.ts";
+import { listModels, submitAdvanced, submitColor, submitFace, submitFit, submitMask, submitMontage, submitObject, submitPeople, submitRedo, submitSimple } from "../../../lib/comfy.ts";
 import { TRACKS_FILE, type Label } from "../../../lib/montage.ts";
 import { DEFAULT_TONE, DETAIL, TONE_MODES, TONE_RANGES, type ColorSettings, type ToneMode, type ToneSettings, type ToneValue } from "../../../lib/color.ts";
 import { CHUNK_SECONDS, FACE_STYLES, type FaceSettings, type FaceStyle } from "../../../lib/face.ts";
 import { MAX_CHARACTERS } from "../../../lib/advanced.ts";
 import { checkAcceleration, MAX_LORAS, STEPS, STRENGTH, type Acceleration, type ModelFiles, type ModelSettings } from "../../../lib/model.ts";
 import { EDIT_MODES, OBJECT_MARGINS, parsePaint, parsePlacement, type EditMode, type ObjectMargin, type ObjectSettings } from "../../../lib/object.ts";
-import { FILE_CHECKS, parseDescriber, parseMask, parsePicture, parseResolution, parseRun, parseSection, parseSimple, parseVideo } from "../../../lib/form.ts";
+import { FILE_CHECKS, parseDescriber, parseMask, parsePicture, parseRedo, parseResolution, parseRun, parseSection, parseSimple, parseVideo } from "../../../lib/form.ts";
 import { MAX_SEED } from "../../../lib/simple.ts";
 
 export const runtime = "nodejs";
@@ -194,6 +194,11 @@ async function submitForm(form: FormData) {
       const { picture, settings } = parseSimple(form);
       const model = parseModel(form, await listModels());
       submit = () => submitSimple(video, section, picture, settings, model);
+    } else if (mode === "redo") {
+      const { picture, settings } = parseSimple(form);
+      const { finished, redo } = parseRedo(form);
+      const model = parseModel(form, await listModels());
+      submit = () => submitRedo(video, section, finished, picture, settings, redo, model);
     } else if (mode === "advanced") {
       const { pictures, maxQuality, settings } = parseAdvanced(form);
       const model = parseModel(form, await listModels());

@@ -1,10 +1,12 @@
 // Form fields shared by /api/jobs and /api/describe.
 import { IMAGE_SIGNATURE, StoredFile, VIDEO_SIGNATURE } from "./http.ts";
 import type { ModelFiles } from "./model.ts";
+import { checkRedo, type Redo } from "./redo.ts";
 import { CLIP_SECONDS, CUSTOM_SIZE, DEFAULT_TARGET, FACE_BLURS, MARGINS, MAX_SEED, MIN_SECTION_SECONDS, MOTION_SIZES, RESOLUTIONS, type FaceBlur, type Margin, type MotionSize, type Preset, type Resolution, type Section, type ShotText, type SimpleSettings } from "./simple.ts";
 
 export const FILE_CHECKS = {
   video: { signature: VIDEO_SIGNATURE, error: "The source must be an MP4, MOV, MKV, WebM or AVI video." },
+  finished: { signature: VIDEO_SIGNATURE, error: "The finished video must be an MP4, MOV, MKV, WebM or AVI video." },
   picture: { signature: IMAGE_SIGNATURE, error: "Photos must be PNG, JPEG or WebP images." },
 };
 
@@ -85,6 +87,15 @@ function parseFaceBlur(form: FormData) {
   const blur = Number(form.get("face_blur") ?? FACE_BLURS[0]);
   if (!FACE_BLURS.includes(blur as FaceBlur)) throw new Error("Choose a supported face detail.");
   return blur as FaceBlur;
+}
+
+export function parseRedo(form: FormData) {
+  const finished = form.get("finished");
+  if (!(finished instanceof StoredFile) || finished.size === 0) throw new Error("Add the finished video.");
+  const [from, to, total] = ["redo_from", "redo_to", "redo_total"].map((name) => Number(form.get(name) ?? NaN));
+  const redo: Redo = { from, to, total };
+  checkRedo(redo);
+  return { finished, redo };
 }
 
 export function parseSimple(form: FormData) {

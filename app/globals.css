@@ -208,9 +208,9 @@ input[type="range"] { accent-color: var(--accent); width: 220px; max-width: 100%
 .compare:hover .before, .compare.paused .before { clip-path: inset(0 calc(100% - var(--split)) 72px 0); }
 .compare:hover .compare-line, .compare.paused .compare-line { bottom: 72px; }
 
-.descriptions label { display: grid; gap: 4px; font-size: 0.86em; }
-.descriptions textarea { background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 7px 9px; width: 100%; font: inherit; font-size: 1rem; resize: vertical; }
-.descriptions textarea:focus { outline: none; border-color: var(--accent); }
+.descriptions label, .redo label { display: grid; gap: 4px; font-size: 0.86em; }
+.descriptions textarea, .redo textarea { background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 7px 9px; width: 100%; font: inherit; font-size: 1rem; resize: vertical; }
+.descriptions textarea:focus, .redo textarea:focus { outline: none; border-color: var(--accent); }
 
 .history { display: grid; gap: 4px; }
 .history h2 { margin: 0; font-size: 14px; color: var(--muted); }

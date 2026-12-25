@@ -5,10 +5,11 @@ import { pruneFace, type FaceSettings } from "./face.ts";
 import { applyDescriber, applyModel, type ModelSettings } from "./model.ts";
 import { PEOPLE_NODES, pruneMontage, type Review } from "./montage.ts";
 import { pruneObject, type ObjectSettings } from "./object.ts";
+import { redoGraph, type Redo } from "./redo.ts";
 import { cropSource, pruneMask, pruneSimple, type ApiGraph, type Margin, type Resolution, type SimpleSettings } from "./simple.ts";
 
 export type SetupRequest =
-  | { kind: "simple"; settings: SimpleSettings; model: ModelSettings }
+  | { kind: "simple"; settings: SimpleSettings; model: ModelSettings; redo?: Redo }
   | { kind: "advanced" | "advanced_maxq"; settings: AdvancedSettings; pictures: number; model: ModelSettings }
   | { kind: "object"; settings: ObjectSettings; picture: boolean; model: ModelSettings }
   | { kind: "face"; settings: FaceSettings; model: ModelSettings }
@@ -62,7 +63,7 @@ const MODEL_INPUTS: Record<string, Record<string, string>> = {
 
 export function setupGraph(source: ApiGraph, selection: SetupRequest): ApiGraph {
   let graph: ApiGraph;
-  if (selection.kind === "simple") graph = pruneSimple(source, selection.settings);
+  if (selection.kind === "simple") graph = selection.redo ? redoGraph(source, selection.settings, selection.redo) : pruneSimple(source, selection.settings);
   else if (selection.kind === "object") graph = pruneObject(source, selection.picture, selection.settings);
   else if (selection.kind === "face") graph = pruneFace(source, selection.settings);
   else if (selection.kind === "color") graph = pruneColor(source, selection.settings);

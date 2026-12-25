@@ -12,6 +12,7 @@ import { ACCELERATIONS, DEFAULT_DESCRIBER, DEFAULT_MODEL, hasSpeedLora, isSpeedL
 import type { EditMode, FitSummary, PaintKeyframe, PlacementKeyframe } from "../lib/object.ts";
 import { Welcome } from "./welcome.tsx";
 import { ObjectPlacement } from "./object-placement.tsx";
+import { RedoPart, type RedoRequest } from "./redo-part.tsx";
 import { FromPicture } from "./from-picture.tsx";
 import { CHUNK_SECONDS, FACE_STYLES, faceChunkCount, type FaceStyle } from "../lib/face.ts";
 import { DEFAULT_PRESET, DEFAULT_TONE, DETAIL, TONE_MODES, TONE_RANGES, toneFromPreset, type ToneSettings, type ToneValue } from "../lib/color.ts";
@@ -20,7 +21,7 @@ import { appearances, renderLabels, type Appearance, type Kept, type Label, type
 type Character = { file: File; url: string; role: string; look?: string };
 type Mode = "simple" | "advanced" | "object" | "post";
 type Post = "face" | "color";
-type Kind = "simple" | "mask" | "advanced" | "advanced_maxq" | "object" | "fit" | "face" | "color" | "people" | "montage";
+type Kind = "simple" | "redo" | "mask" | "advanced" | "advanced_maxq" | "object" | "fit" | "face" | "color" | "people" | "montage";
 type TonePreset = { name: string; settings: Record<string, unknown> };
 // frames: the video, part and crop SAM saw
 type Run = { id: string; kind: Kind; margin: Margin; clips: number; clipSeconds: number; startedAt: number; frames: string };
@@ -36,7 +37,7 @@ const HISTORY_KEY = "openjutsu.history";
 const HISTORY_LENGTH = 20;
 
 const KIND_LABELS: Record<Kind, string> = {
-  simple: "Person swap", mask: "Mask check", advanced: "Advanced swap", advanced_maxq: "Advanced swap", object: "Object swap", fit: "Fit check",
+  simple: "Person swap", redo: "Redo a part", mask: "Mask check", advanced: "Advanced swap", advanced_maxq: "Advanced swap", object: "Object swap", fit: "Fit check",
   face: "Fix faces", color: "Fix colours", people: "Find people", montage: "Montage",
 };
 const PACK_STATES: Record<PackState, string> = {
@@ -580,12 +581,14 @@ export function Openjutsu() {
     setLook({ file: files[0], url: URL.createObjectURL(files[0]) });
   }
 
-  async function submit(kind: Kind, review?: Review) {
+  async function submit(kind: Kind, review?: Review, redo?: RedoRequest & { finished: File }) {
+    const swap = kind === "simple" || kind === "redo";
     if (!video || (kind === "fit" ? !placement.length : kind !== "mask" && kind !== "people" && !ready)) return;
     setSubmitting(true);
     setCheckingSetup(true);
     setSetup(null);
     setFormError("");
+    const ownShots = redo ? (redo.text.trim() ? [{ start: 0, text: redo.text }] : []) : described ? shots : [];
     const form = new FormData();
     form.set("mode", kind);
     form.set("video", video.file);
@@ -597,18 +600,23 @@ export function Openjutsu() {
     form.set("no_lip_sync", String(noLipSync));
     form.set("margin", margin);
     form.set("target", target);
-    if (kind === "simple" && character) {
+    if (redo) {
+      form.set("finished", redo.finished);
+      for (const side of ["from", "to", "total"] as const) form.set(`redo_${side}`, String(redo[side]));
+    }
+    if (swap && character) {
       form.set("picture", character.file);
       form.set("role", character.role);
     }
-    if (kind === "simple") {
+    if (swap) {
       if (character?.look?.trim()) form.set("look", character.look);
-      if (described) form.set("shots", JSON.stringify(shots));
+      if (ownShots.length) form.set("shots", JSON.stringify(ownShots));
       form.set("face_blur", String(faceBlur));
       form.set("resolution", resolutionField);
       form.set("seed", String(seed));
       form.set("clip_seconds", String(clipSeconds));
     }
+    if (redo) form.set("seed", String(redo.seed));
     if (kind === "advanced" || kind === "advanced_maxq") {
       form.set("mode", "advanced");
       for (const c of shown) {
@@ -689,7 +697,7 @@ export function Openjutsu() {
     const shared = { resolution, motion, hatFix, noLipSync, margin, seed, clipSeconds };
     const selectedModel = { model, loras: enabledLoras, steps, describer, textEncoder, videoVae, audioVae, acceleration: selectedAcceleration };
     let selection: SetupRequest;
-    if (kind === "simple") selection = { kind, settings: { ...shared, role: character?.role ?? "", target: String(form.get("target")), look: character?.look, shots: described ? shots : [], faceBlur }, model: selectedModel };
+    if (swap) selection = { kind: "simple", ...(redo ? { redo: { from: redo.from, to: redo.to, total: redo.total } } : {}), settings: { ...shared, role: character?.role ?? "", target: String(form.get("target")), look: character?.look, shots: ownShots, faceBlur }, model: selectedModel };
     else if (kind === "advanced" || kind === "advanced_maxq") selection = { kind, settings: { ...shared, roles: shown.map((c) => c.role) }, pictures: shown.length, model: selectedModel };
     else if (kind === "montage") selection = { kind, settings: { ...shared, roles: shown.map((c) => c.role) }, pictures: shown.length, review: review ?? null, model: selectedModel };
     else if (kind === "object") selection = { kind, settings: { ...shared, mode: editMode as EditMode, target: String(form.get("target")), changeTo, biggestOnly, keepOutline,
@@ -710,7 +718,7 @@ export function Openjutsu() {
       const response = await fetch("/api/jobs", { method: "POST", body: form });
       const body = await response.json();
       if (!response.ok) throw new Error(body.error ?? "Could not start the job.");
-      const next: Run = { id: body.id, kind, margin, clips: Math.max(clips, 1), clipSeconds: kind === "face" ? chunkSeconds : clipSeconds, startedAt: Date.now(), frames };
+      const next: Run = { id: body.id, kind, margin, clips: redo ? 1 : Math.max(clips, 1), clipSeconds: kind === "face" ? chunkSeconds : clipSeconds, startedAt: Date.now(), frames };
       writeRun(next);
       setHistory((list) => [next, ...list.filter((p) => p.id !== next.id)].slice(0, HISTORY_LENGTH));
       setJob(body);
@@ -755,6 +763,23 @@ export function Openjutsu() {
     setSetup(null);
     writeRun(past);
     setRun(past);
+  }
+
+  async function redoPart(redo: RedoRequest) {
+    if (!job?.video) return;
+    setFormError("");
+    let finished: File;
+    setSubmitting(true);
+    try {
+      const response = await fetch(job.video.url);
+      if (!response.ok) throw new Error();
+      finished = new File([await response.blob()], job.video.name, { type: "video/mp4" });
+    } catch {
+      setFormError("Could not load the finished video from ComfyUI.");
+      setSubmitting(false);
+      return;
+    }
+    await submit("redo", undefined, { ...redo, finished });
   }
 
   async function fixResult(next: Post) {
@@ -845,7 +870,8 @@ export function Openjutsu() {
         <RunView
           run={run} job={job} progress={progress} preview={preview} streamError={streamError} now={now}
           before={video && same ? { url: video.url, start: whole ? 0 : part.start } : null}
-          onCancel={cancel} onReset={reset} onFix={fixResult} onGenerate={!video || !same || submitting ? null : mode === "simple" && character ? () => submit("simple") : run.kind === "fit" && ready ? () => submit("object") : null}
+          onCancel={cancel} onReset={reset} onFix={fixResult} submitting={submitting}
+          onRedo={video?.duration && same && character ? redoPart : null} sourceSeconds={part.length || video?.duration || 0} onGenerate={!video || !same || submitting ? null : mode === "simple" && character ? () => submit("simple") : run.kind === "fit" && ready ? () => submit("object") : null}
           onUseBox={video && same ? (box) => { setPlacement([{ frame: Math.round((whole ? 0 : part.start) * 24), ...box }]); reset(); } : null}
           margin={margin} onMargin={setMargin} onRecheck={video && !submitting ? () => submit("mask") : null}
           photos={shown.map((c) => c.url)}
@@ -1315,14 +1341,17 @@ export function Openjutsu() {
   );
 }
 
-function RunView({ run, job, progress, preview, streamError, now, before, onCancel, onReset, onFix, onGenerate, onUseBox, margin, onMargin, onRecheck, photos, onMontage, frames, onRetry }: {
+function RunView({ run, job, progress, preview, streamError, now, before, onCancel, onReset, onFix, onGenerate, onUseBox, margin, onMargin, onRecheck, photos, onMontage, frames, onRetry, onRedo, sourceSeconds, submitting }: {
   run: Run; job: PublicJob | null; progress: Progress | null; preview: string; streamError: string; now: number;
   before: { url: string; start: number } | null;
   onCancel: () => void; onReset: () => void; onFix: (post: Post) => void; onGenerate: (() => void) | null;
   onUseBox: ((box: NonNullable<FitSummary["needed"]>) => void) | null;
   margin: Margin; onMargin: (margin: Margin) => void; onRecheck: (() => void) | null;
   photos: string[]; onMontage: ((tracks: string, labels: Label[]) => void) | null; frames: string; onRetry: (() => void) | null;
+  onRedo: ((redo: RedoRequest) => void) | null; sourceSeconds: number; submitting: boolean;
 }) {
+  const [redoing, setRedoing] = useState(false);
+  useEffect(() => setRedoing(false), [run.id]);
   const status = job?.status ?? "queued";
   const clips = Math.max(run.clips, progress?.clip ?? 1);
   const people = run.kind === "people";
@@ -1350,6 +1379,11 @@ function RunView({ run, job, progress, preview, streamError, now, before, onCanc
     return <FitCheck url={job.video.url} data={job.data} onUseBox={onUseBox} onGenerate={onGenerate} onBack={onReset} />;
   }
 
+  const swap = run.kind === "simple" || run.kind === "redo";
+  if (redoing && onRedo && swap && status === "succeeded" && job?.video) {
+    return <RedoPart key={job.id} url={job.video.url} sourceSeconds={sourceSeconds} busy={submitting} onRedo={onRedo} onBack={() => setRedoing(false)} />;
+  }
+
   if (status === "succeeded" && job?.video) {
     return (
       <section className="panel result">
@@ -1357,9 +1391,11 @@ function RunView({ run, job, progress, preview, streamError, now, before, onCanc
         {run.kind === "montage" && job.data && <KeptNote url={job.data} />}
         <div className="row">
           <a className="primary" href={`${job.video.url}?download`} download={job.video.name}>Download MP4</a>
+          {swap && <button className="secondary" disabled={!onRedo} onClick={() => setRedoing(true)}>Redo a part</button>}
           {POSTS.filter((p) => p.id !== run.kind).map((p) => <button key={p.id} className="secondary" onClick={() => onFix(p.id)}>{p.label}</button>)}
           <button className="secondary" onClick={onReset}>{run.kind === "object" ? "New edit" : run.kind === "face" || run.kind === "color" ? "Fix another" : "New swap"}</button>
         </div>
+        {swap && !onRedo && <p className="hint">To redo a part, choose the same source video, part and photo in Simple motion transfer, then open this job again.</p>}
       </section>
     );
   }
@@ -1408,7 +1444,7 @@ function RunView({ run, job, progress, preview, streamError, now, before, onCanc
         <p className="error">{streamError}</p>
         <CopyDetails lines={[jobLine(run, job), `Stream error: ${streamError}`]} />
       </div>}
-      <p className="hint">{people ? "SAM tracks everyone over the whole video, then Qwen matches each person to a role." : mask ? "SAM tracks the whole video once, about a minute per 3 s of video." : color ? "Every frame goes through the filters, then the video is saved with its soundtrack." : face ? "The face is tracked over the whole video, then each chunk is regenerated; nothing is saved until the end." : "Each clip is saved as it finishes, so a rerun with the same inputs resumes where it stopped."} You can close this page and come back.</p>
+      <p className="hint">{people ? "SAM tracks everyone over the whole video, then Qwen matches each person to a role." : mask ? "SAM tracks the whole video once, about a minute per 3 s of video." : color ? "Every frame goes through the filters, then the video is saved with its soundtrack." : face ? "The face is tracked over the whole video, then each chunk is regenerated; nothing is saved until the end." : run.kind === "redo" ? "Only the chosen part is generated, then put into the finished video, which stays saved as it was." : "Each clip is saved as it finishes, so a rerun with the same inputs resumes where it stopped."} You can close this page and come back.</p>
       <div className="row">
         <button className="secondary" onClick={onCancel}>Cancel</button>
         <button className="secondary" onClick={onReset}>Back</button>
