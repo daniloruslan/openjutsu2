@@ -18,10 +18,13 @@ export type SetupRequest =
   | { kind: "fit"; resolution: Resolution }
   | { kind: "montage"; settings: AdvancedSettings; pictures: number; review: Review | null; model: ModelSettings };
 
+// Why a pack's nodes are not there, when ComfyUI's log or ComfyUI-Manager tells; reason is the import error.
+export type PackState = "missing" | "failed" | "outdated" | "disabled";
+
 export type SetupResult = {
   ok: boolean;
   error?: string;
-  packs: { name: string; url: string; nodes: string[] }[];
+  packs: { name: string; url: string; nodes: string[]; state?: PackState; reason?: string }[];
   models: { name: string; folder: string }[];
 };
 
@@ -46,6 +49,7 @@ const CORE = { name: "ComfyUI (update required)", url: "https://github.com/Comfy
 // Adds no nodes, so it is found by its route instead. Without it, live progress stops when the proxy reconnects.
 const WEBSOCKET_FIX = { name: "comfyui-websocket-reconnect-fix", url: "https://github.com/D3voz/comfyui-websocket-reconnect-fix", nodes: [] as string[] };
 const PACK_HINT = "Already installed? ComfyUI may be too old for the pack, or the pack failed to load. Update ComfyUI, restart it and check its console for import errors.";
+const FAILED_HINT = "Installing a pack that failed to load again does not help: fix the import error shown in ComfyUI's console, usually a missing Python package or an outdated ComfyUI, then restart ComfyUI.";
 const MODEL_INPUTS: Record<string, Record<string, string>> = {
   UNETLoader: { unet_name: "diffusion_models" },
   LoraLoaderModelOnly: { lora_name: "loras" },
@@ -99,6 +103,43 @@ export function inspectSetup(graph: ApiGraph, registry: NodeRegistry): SetupResu
   return result;
 }
 
+type InstalledPacks = Record<string, { ver?: string; aux_id?: string | null; enabled?: boolean }>;
+
+// ComfyUI registers nothing for a pack whose import failed, so /object_info cannot tell it from one that is not there.
+// The start-up lines of ComfyUI's log can, until newer lines push them out; ComfyUI-Manager lists the installed folders.
+export function packState(url: string, log: string, installed: InstalledPacks | null): { state?: PackState; reason?: string } {
+  const [owner, repo] = new URL(url).pathname.toLowerCase().split("/").slice(1);
+  const inFolder = (path: string) => path.trim().toLowerCase().split(/[\\/]/).at(-1)?.replace(/\.git$/, "") === repo;
+  const imports = [...log.matchAll(/^.*?\d+\.\d+ seconds( \(IMPORT FAILED\))?: (.+)$/gm)];
+  const errors = [...log.matchAll(/Cannot import (.+?) module for custom nodes: (.*)$/gm)];
+  const line = imports.find(([, , path]) => inFolder(path));
+  const error = errors.find(([, path]) => inFolder(path));
+  if (line?.[1] || (error && !line)) return { state: "failed", ...(error?.[2].trim() ? { reason: error[2].trim().slice(0, 300) } : {}) };
+  if (line) return { state: "outdated" };
+  const folder = Object.entries(installed ?? {}).find(([name, pack]) => inFolder(name) || pack.aux_id?.toLowerCase() === `${owner}/${repo}`)?.[1];
+  if (folder) return { state: folder.enabled === false ? "disabled" : "failed" };
+  return installed || (imports.length && /Import times for custom nodes:/.test(log)) ? { state: "missing" } : {};
+}
+
+// Both sources are optional: ComfyUI calls its log route internal, and ComfyUI-Manager may not be there.
+async function explainPacks(result: SetupResult, registry: NodeRegistry) {
+  const packs = result.packs.filter((pack) => pack.url !== CORE.url);
+  if (!packs.length) return;
+  const [log, installed] = await Promise.all([
+    comfyUi("/internal/logs/raw", 4000).then(({ entries }: { entries: { m: string }[] }) => entries.map((entry) => entry.m).join("").replace(/\x1b\[[\d;]*m/g, ""), () => "").catch(() => ""),
+    comfyUi("/customnode/installed", 4000).then((list: InstalledPacks) => {
+      const entries = Object.values(list ?? {});
+      return entries.length && entries.every((pack) => pack && typeof pack === "object" && ("ver" in pack || "enabled" in pack)) ? list : null;
+    }).catch(() => null),
+  ]);
+  for (const pack of packs) {
+    const loaded = PACKS.find((p) => p.url === pack.url)?.nodes.some((node) => Object.hasOwn(registry, node));
+    Object.assign(pack, loaded ? { state: "outdated" } : packState(pack.url, log, installed));
+  }
+  if (packs.every((pack) => pack.state)) delete result.error;
+  if (packs.some((pack) => pack.state === "failed")) result.error = FAILED_HINT;
+}
+
 // Full /object_info rebuilds every node's info per request and can take over 20 s on large installs; ask only for the graph's nodes.
 export async function checkSetup(graph: ApiGraph): Promise<SetupResult> {
   try {
@@ -108,8 +149,10 @@ export async function checkSetup(graph: ApiGraph): Promise<SetupResult> {
       comfyUi("/websocket_reconnect_fix", 8000).then(() => true, () => false),
     ]);
     if (answers.some((info) => !info || typeof info !== "object" || Array.isArray(info))) throw new Error("Invalid node info");
-    const result = inspectSetup(graph, Object.assign({}, ...answers));
-    if (!websocketFix) Object.assign(result, { ok: false, error: PACK_HINT, packs: [...result.packs, WEBSOCKET_FIX] });
+    const registry: NodeRegistry = Object.assign({}, ...answers);
+    const result = inspectSetup(graph, registry);
+    if (!websocketFix) Object.assign(result, { ok: false, error: PACK_HINT, packs: [...result.packs, { ...WEBSOCKET_FIX }] });
+    await explainPacks(result, registry);
     return result;
   } catch {
     return { ok: false, error: "Could not check ComfyUI. Make sure it is running and COMFYUI_URL points to it, then try again.", packs: [], models: [] };

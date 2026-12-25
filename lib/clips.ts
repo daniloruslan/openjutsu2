@@ -7,6 +7,11 @@ const OVERLAP = 39;
 
 const gridFloor = (frames: number) => Math.floor((frames - 5) / 17) * 17 + 5;
 
+// The longest clip a clip length setting gives, in seconds: H3 generates 17n+5 frames.
+export function realClipSeconds(clipSeconds: number) {
+  return gridFloor(Math.floor(clipSeconds * FPS)) / FPS;
+}
+
 // [length, context] per clip: each clip is the longest that fits and repeats the previous clip's last frames.
 function clipPlan(durationSeconds: number, clipSeconds: number) {
   const total = Math.floor(durationSeconds * FPS);

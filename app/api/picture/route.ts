@@ -1,9 +1,9 @@
-import { randomUUID } from "node:crypto";
 import { openAsBlob } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { apiAccess, HttpError, IMAGE_SIGNATURE, readFormData, StoredFile, validateJobId, VIDEO_SIGNATURE } from "../../../lib/http.ts";
 import { canvasSize, isLink, MAX_SEED, type ApiGraph } from "../../../lib/simple.ts";
+import { comfy, failure, uploadFile } from "../../../lib/direct.ts";
 import { listModels } from "../../../lib/comfy.ts";
 import { applyPictureVideoSettings, DEFAULT_PICTURE_VIDEO, parsePictureVideoSettings, pictureLoras, solarLoraFiles, type PictureVideoSettings } from "../../../lib/picture.ts";
 
@@ -17,32 +17,12 @@ const FILE_CHECKS = {
 type OutputFile = { filename: string; subfolder?: string; type?: string };
 type History = { prompt?: [number, string, ApiGraph]; status?: { status_str?: string; completed?: boolean }; outputs?: Record<string, { images?: OutputFile[]; gifs?: OutputFile[] }> };
 
-async function comfy(path: string, init?: RequestInit) {
-  const base = (process.env.COMFYUI_URL?.trim() || "http://127.0.0.1:8188").replace(/\/+$/, "");
-  const response = await fetch(`${base}${path}`, { ...init, cache: "no-store", redirect: "error", signal: AbortSignal.timeout(30_000) });
-  if (!response.ok) {
-    const data = await response.json().catch(() => null);
-    const details = Object.values(data?.node_errors ?? {}).flatMap((node) => (node as { errors?: { message: string; details?: string }[] }).errors ?? [])
-      .map((error) => `${error.message}${error.details ? `: ${error.details}` : ""}`).join("; ");
-    throw new HttpError(502, details || data?.error?.message || `ComfyUI answered with HTTP ${response.status}. Check its console.`);
-  }
-  return response;
-}
-
 async function template(stage: "prepare" | "motion" | "solar"): Promise<ApiGraph> {
   return JSON.parse(await readFile(join(process.cwd(), "workflows", "picture", `from_picture_${stage}_flux3.api.json`), "utf8"));
 }
 
 function view(file: OutputFile) {
   return `/view?${new URLSearchParams({ filename: file.filename, subfolder: file.subfolder ?? "", type: file.type ?? "output" })}`;
-}
-
-async function uploadFile(blob: Blob, extension: string) {
-  const form = new FormData();
-  form.set("image", blob, `openjutsu_picture_${randomUUID()}${extension}`);
-  form.set("type", "input");
-  const asset = await (await comfy("/upload/image", { method: "POST", body: form })).json();
-  return asset.subfolder ? `${asset.subfolder}/${asset.name}` : asset.name;
 }
 
 async function history(id: string) {
@@ -57,10 +37,6 @@ async function history(id: string) {
     if (item.status?.status_str === "error") throw new HttpError(422, "Generation failed. Check the ComfyUI console for missing models or memory errors.");
   }
   return item;
-}
-
-function failure(error: unknown) {
-  return Response.json({ error: error instanceof HttpError ? error.message : "Could not reach ComfyUI. Start it locally and try again." }, { status: error instanceof HttpError ? error.status : 502 });
 }
 
 let uploading = false;

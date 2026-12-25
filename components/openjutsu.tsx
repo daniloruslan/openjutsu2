@@ -2,10 +2,11 @@
 
 import { useEffect, useRef, useState, type CSSProperties, type DragEvent, type PointerEvent, type ReactNode } from "react";
 import type { PublicJob } from "../lib/comfy.ts";
-import type { SetupRequest, SetupResult } from "../lib/setup.ts";
+import type { PackState, SetupRequest, SetupResult } from "../lib/setup.ts";
 import type { NodeInfo } from "../lib/progress.ts";
-import { clipCount, clipStarts } from "../lib/clips.ts";
-import { CLIP_SECONDS, DEFAULT_TARGET, MARGINS, MAX_SEED, MIN_SECTION_SECONDS, MOTION_SIZES, RESOLUTIONS, CUSTOM_SIZE, canvasSize, type Margin, type MotionSize, type Resolution, type Section, type Size } from "../lib/simple.ts";
+import { clipCount, clipStarts, realClipSeconds } from "../lib/clips.ts";
+import { mergeShots } from "../lib/describe.ts";
+import { CLIP_SECONDS, DEFAULT_TARGET, MARGINS, MAX_SEED, MIN_SECTION_SECONDS, MOTION_SIZES, RESOLUTIONS, CUSTOM_SIZE, FACE_BLURS, animalIn, canvasSize, type FaceBlur, type Margin, type MotionSize, type Resolution, type Section, type ShotText, type Size } from "../lib/simple.ts";
 import { MAX_CHARACTERS } from "../lib/advanced.ts";
 import { ACCELERATIONS, DEFAULT_DESCRIBER, DEFAULT_MODEL, hasSpeedLora, isSpeedLora, MAX_LORAS, STEPS, STRENGTH, type Acceleration, type Lora, type ModelFiles } from "../lib/model.ts";
 import type { EditMode, FitSummary, PaintKeyframe, PlacementKeyframe } from "../lib/object.ts";
@@ -16,7 +17,7 @@ import { CHUNK_SECONDS, FACE_STYLES, faceChunkCount, type FaceStyle } from "../l
 import { DEFAULT_PRESET, DEFAULT_TONE, DETAIL, TONE_MODES, TONE_RANGES, toneFromPreset, type ToneSettings, type ToneValue } from "../lib/color.ts";
 import { appearances, renderLabels, type Appearance, type Kept, type Label, type People, type Review } from "../lib/montage.ts";
 
-type Character = { file: File; url: string; role: string };
+type Character = { file: File; url: string; role: string; look?: string };
 type Mode = "simple" | "advanced" | "object" | "post";
 type Post = "face" | "color";
 type Kind = "simple" | "mask" | "advanced" | "advanced_maxq" | "object" | "fit" | "face" | "color" | "people" | "montage";
@@ -37,6 +38,9 @@ const HISTORY_LENGTH = 20;
 const KIND_LABELS: Record<Kind, string> = {
   simple: "Person swap", mask: "Mask check", advanced: "Advanced swap", advanced_maxq: "Advanced swap", object: "Object swap", fit: "Fit check",
   face: "Fix faces", color: "Fix colours", people: "Find people", montage: "Montage",
+};
+const PACK_STATES: Record<PackState, string> = {
+  missing: "Not installed", failed: "Installed, but not loaded", outdated: "Loaded, but without these nodes: update the pack", disabled: "Installed, but disabled in ComfyUI-Manager",
 };
 const STATUS_LABELS: Record<string, string> = { succeeded: "Done", failed: "Failed", canceled: "Canceled", expired: "Expired" };
 
@@ -95,7 +99,7 @@ type Settings = {
   margin: Margin; target: string; editMode: EditTab; editTarget: string; biggestOnly: boolean; keepOutline: boolean; post: Post;
   detailOn: boolean; detail: number; toneOn: boolean; tone: ToneSettings; tonePreset: string; faceStyle: FaceStyle;
   chunkSeconds: number; seed: number; clipSeconds: number; motion: MotionSize; steps: number; model: string; loras: Lora[];
-  useLoras: boolean; describer: string; textEncoder: string; videoVae: string; audioVae: string; acceleration: Acceleration;
+  useLoras: boolean; describer: string; textEncoder: string; videoVae: string; audioVae: string; acceleration: Acceleration; faceBlur: FaceBlur;
 };
 
 const isBoolean = (value: unknown) => typeof value === "boolean";
@@ -117,7 +121,7 @@ const SETTING_CHECKS: Record<keyof Settings, (value: unknown) => boolean> = {
   seed: (value) => Number.isInteger(value) && inRange({ min: 0, max: MAX_SEED })(value), clipSeconds: inRange(CLIP_SECONDS),
   motion: oneOf(MOTION_SIZES), steps: (value) => Number.isInteger(value) && inRange(STEPS)(value), model: isString,
   loras: (value) => Array.isArray(value) && value.length <= MAX_LORAS && value.every((l) => !!l && isString(l.name) && inRange(STRENGTH)(l.strength) && (l.speed === undefined || isBoolean(l.speed)) && (l.enabled === undefined || isBoolean(l.enabled))),
-  useLoras: isBoolean, describer: isString, textEncoder: isString, videoVae: isString, audioVae: isString, acceleration: oneOf(ACCELERATIONS),
+  useLoras: isBoolean, describer: isString, textEncoder: isString, videoVae: isString, audioVae: isString, acceleration: oneOf(ACCELERATIONS), faceBlur: oneOf(FACE_BLURS),
 };
 
 function readSettings(defaults: Settings): Settings {
@@ -143,6 +147,12 @@ function placeStart(place: (typeof PLACES)[number], duration: number, length: nu
 
 function timecode(seconds: number) {
   return `${Math.floor(seconds / 60)}:${(seconds % 60).toFixed(1).padStart(4, "0")}`;
+}
+
+// H3's clip lengths go in steps of 17 frames, so most settings give a shorter clip.
+function lengthText(setting: number) {
+  const real = realClipSeconds(setting);
+  return `Up to ${real.toFixed(1)} s${setting - real >= 0.05 ? ` (${setting.toFixed(1)} s rounded down to H3's frame steps)` : ""}`;
 }
 
 function elapsed(ms: number) {
@@ -248,6 +258,11 @@ export function Openjutsu() {
   const [customSize, setCustomSize] = useState<Size>({ width: 1248, height: 736 });
   const [hatFix, setHatFix] = useState(false);
   const [noLipSync, setNoLipSync] = useState(false);
+  const [faceBlur, setFaceBlur] = useState<FaceBlur>(FACE_BLURS[0]);
+  // Per video, part and clip length, so going back to earlier settings brings their texts back.
+  const [shotTexts, setShotTexts] = useState<Record<string, ShotText[]>>({});
+  const [describing, setDescribing] = useState("");
+  const [describeError, setDescribeError] = useState("");
   const [margin, setMargin] = useState<Margin>("normal");
   const [target, setTarget] = useState(DEFAULT_TARGET);
   const [editMode, setEditMode] = useState<EditTab>("change");
@@ -310,7 +325,7 @@ export function Openjutsu() {
   const settings: Settings = {
     mode, maxQuality, montage, resolution, customSize, hatFix, noLipSync, margin, target, editMode, editTarget, biggestOnly, keepOutline, post,
     detailOn, detail, toneOn, tone, tonePreset, faceStyle, chunkSeconds, seed, clipSeconds, motion, steps, model, loras,
-    useLoras, describer, textEncoder, videoVae, audioVae, acceleration,
+    useLoras, describer, textEncoder, videoVae, audioVae, acceleration, faceBlur,
   };
   const savedSettings = JSON.stringify(settings);
 
@@ -323,7 +338,7 @@ export function Openjutsu() {
     setClipSeconds(s.clipSeconds); setMotion(s.motion); setSteps(s.steps); setModel(s.model); setLoras(s.loras);
     try { setWelcome(localStorage.getItem(WELCOME_KEY) !== "1"); } catch { setWelcome(true); }
     setDescriber(s.describer);
-    setUseLoras(s.useLoras); setTextEncoder(s.textEncoder); setVideoVae(s.videoVae); setAudioVae(s.audioVae); setAcceleration(s.acceleration);
+    setUseLoras(s.useLoras); setTextEncoder(s.textEncoder); setVideoVae(s.videoVae); setAudioVae(s.audioVae); setAcceleration(s.acceleration); setFaceBlur(s.faceBlur);
     setRestored(true);
   }, []);
 
@@ -479,6 +494,10 @@ export function Openjutsu() {
     setCharacters(characters.filter((_, i) => i !== index));
   }
 
+  function setCharacterLook(index: number, look: string) {
+    setCharacters(characters.map((c, i) => (i === index ? { ...c, look } : c)));
+  }
+
   function setRole(index: number, role: string) {
     setCharacters(characters.map((c, i) => (i === index ? { ...c, role } : c)));
   }
@@ -498,6 +517,52 @@ export function Openjutsu() {
     setCustomSize(size);
     setResolution(size);
     return snapped;
+  }
+
+  const shotsKey = `${frames} ${clipSeconds}`;
+  const shots = shotTexts[shotsKey] ?? (video?.duration ? clipStarts(part.length || video.duration, clipSeconds).map((start) => ({ start: start / 24, text: "" })) : []);
+  const described = shots.some((shot) => shot.text.trim());
+  const animal = animalIn(target);
+
+  // Fills the empty fields; texts already written stay.
+  async function describe() {
+    if (!video || !character) return;
+    const { url } = character;
+    const form = new FormData();
+    form.set("video", video.file);
+    if (!whole) {
+      form.set("start", part.start.toFixed(2));
+      form.set("length", part.length.toFixed(2));
+    }
+    form.set("picture", character.file);
+    for (const [name, value] of Object.entries({ role: character.role, look: character.look ?? "", target, resolution: resolutionField, motion, seed, clip_seconds: clipSeconds, describer })) form.set(name, String(value));
+    const ask = async (body: BodyInit) => {
+      const json = typeof body === "string";
+      const response = await fetch("/api/describe", { method: "POST", body, ...(json ? { headers: { "Content-Type": "application/json" } } : {}) });
+      const { id, error } = await response.json();
+      if (!response.ok) throw new Error(error ?? "Could not start the descriptions.");
+      for (let failures = 0; ;) {
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+        const answer = await fetch(`/api/describe?id=${encodeURIComponent(id)}`).then(async (r) => ({ status: r.status, data: await r.json() }), () => null);
+        if (answer?.status === 200) {
+          if (answer.data.status === "ready") return { id, ...answer.data } as { id: string; look?: string; shots?: ShotText[] };
+          failures = 0;
+        } else if ((answer && answer.status < 500) || ++failures > 5) throw new Error(answer?.data.error ?? "Lost the connection to ComfyUI.");
+      }
+    };
+    setDescribeError("");
+    try {
+      setDescribing("Reading the photo and splitting the video…");
+      const plan = await ask(form);
+      if (plan.look) setCharacters((list) => list.map((c) => (c.url === url && !c.look?.trim() ? { ...c, look: plan.look } : c)));
+      setDescribing("Describing the clips…");
+      const { shots: found = [] } = await ask(JSON.stringify({ plan: plan.id }));
+      setShotTexts((texts) => ({ ...texts, [shotsKey]: mergeShots(texts[shotsKey] ?? [], found) }));
+    } catch (error) {
+      setDescribeError(error instanceof Error ? error.message : "Could not write the descriptions.");
+    } finally {
+      setDescribing("");
+    }
   }
 
   const edit = EDITS.find((e) => e.id === editMode)!;
@@ -537,6 +602,9 @@ export function Openjutsu() {
       form.set("role", character.role);
     }
     if (kind === "simple") {
+      if (character?.look?.trim()) form.set("look", character.look);
+      if (described) form.set("shots", JSON.stringify(shots));
+      form.set("face_blur", String(faceBlur));
       form.set("resolution", resolutionField);
       form.set("seed", String(seed));
       form.set("clip_seconds", String(clipSeconds));
@@ -621,7 +689,7 @@ export function Openjutsu() {
     const shared = { resolution, motion, hatFix, noLipSync, margin, seed, clipSeconds };
     const selectedModel = { model, loras: enabledLoras, steps, describer, textEncoder, videoVae, audioVae, acceleration: selectedAcceleration };
     let selection: SetupRequest;
-    if (kind === "simple") selection = { kind, settings: { ...shared, role: character?.role ?? "", target: String(form.get("target")) }, model: selectedModel };
+    if (kind === "simple") selection = { kind, settings: { ...shared, role: character?.role ?? "", target: String(form.get("target")), look: character?.look, shots: described ? shots : [], faceBlur }, model: selectedModel };
     else if (kind === "advanced" || kind === "advanced_maxq") selection = { kind, settings: { ...shared, roles: shown.map((c) => c.role) }, pictures: shown.length, model: selectedModel };
     else if (kind === "montage") selection = { kind, settings: { ...shared, roles: shown.map((c) => c.role) }, pictures: shown.length, review: review ?? null, model: selectedModel };
     else if (kind === "object") selection = { kind, settings: { ...shared, mode: editMode as EditMode, target: String(form.get("target")), changeTo, biggestOnly, keepOutline,
@@ -757,6 +825,8 @@ export function Openjutsu() {
             <p className="hint">Use ComfyUI Manager or follow the links below for installation and Python dependency instructions. If ComfyUI itself is listed, update ComfyUI. Then restart ComfyUI and try again.</p>
             <ul>{setup.packs.map((pack) => <li key={pack.url}>
               <a href={pack.url} target="_blank" rel="noopener noreferrer">{pack.name} ↗</a>
+              {pack.state && <strong>{PACK_STATES[pack.state]}</strong>}
+              {pack.reason && <small>Import error: {pack.reason}</small>}
               {pack.nodes.length > 0 && <small>Missing nodes: {pack.nodes.join(", ")}</small>}
             </li>)}</ul>
           </>}
@@ -767,7 +837,7 @@ export function Openjutsu() {
             </li>)}</ul>
           </>}
           <CopyDetails lines={[tab, "Setup check failed", setup.error ? `Error: ${setup.error}` : "",
-            ...setup.packs.map((pack) => `Missing pack: ${pack.name} ${pack.url}${pack.nodes.length ? ` (nodes: ${pack.nodes.join(", ")})` : ""}`),
+            ...setup.packs.map((pack) => `Missing pack: ${pack.name} ${pack.url}${pack.state ? ` [${pack.state}${pack.reason ? `: ${pack.reason}` : ""}]` : ""}${pack.nodes.length ? ` (nodes: ${pack.nodes.join(", ")})` : ""}`),
             ...setup.models.map((item) => `Missing model: ComfyUI/models/${item.folder}/${item.name}`)]} />
         </section>
       )}
@@ -1028,7 +1098,7 @@ export function Openjutsu() {
             )}
             {mode === "simple" && (
               <div className="setting">
-                <span>What to replace <small>What SAM tracks, in English: person, cat, dog, or a short description such as “black and white cat”. The biggest match is replaced.</small></span>
+                <span>What to replace <small>What SAM tracks, in English: person, cat, dog, or a short description such as “black and white cat”. The biggest match is replaced.{animal && ` Treated as an animal (${animal}): the descriptions ask about coat and markings, not hair and clothes.`}</small></span>
                 <input className="target-input" aria-label="What to replace" placeholder={DEFAULT_TARGET} value={target} onChange={(event) => setTarget(event.target.value)} />
               </div>
             )}
@@ -1042,6 +1112,12 @@ export function Openjutsu() {
               <input type="checkbox" checked={noLipSync} onChange={(event) => setNoLipSync(event.target.checked)} />
               <i aria-hidden />
             </label>}
+            {mode === "simple" && noLipSync && <div className="setting">
+              <span>Face detail <small>Blur over the source face H3 copies the expressions from. Less blur keeps finer expressions such as a smile, but the source character&apos;s own features may show through.</small></span>
+              <div className="segmented">
+                {FACE_BLURS.map((blur) => <button key={blur} className={blur === faceBlur ? "on" : ""} onClick={() => setFaceBlur(blur)}>{blur}</button>)}
+              </div>
+            </div>}
             {mode === "advanced" && !montage && (
               <label className="setting toggle">
                 <span>One pass per person <small>Each character gets their own H3 pass with only their photo, so about twice the generation time.{shown.length === 2 ? "" : " Needs exactly two characters."}</small></span>
@@ -1066,12 +1142,12 @@ export function Openjutsu() {
               </div>
               {faceFix ? (
                 <div className="setting">
-                  <span>Chunk length <small>{chunkSeconds.toFixed(1)} s of face per H3 generation; chunks overlap by 1 s and are crossfaded.</small></span>
+                  <span>Chunk length <small>{lengthText(chunkSeconds)} of face per H3 generation; chunks overlap by 1 s and are crossfaded.</small></span>
                   <input type="range" min={CHUNK_SECONDS.min} max={CHUNK_SECONDS.max} step={0.5} value={chunkSeconds} onChange={(event) => setChunkSeconds(Number(event.target.value))} />
                 </div>
               ) : (
                 <div className="setting">
-                  <span>Clip length <small>{clipSeconds.toFixed(1)} s per H3 generation</small></span>
+                  <span>Clip length <small>{lengthText(clipSeconds)} per H3 generation</small></span>
                   <input type="range" min={CLIP_SECONDS.min} max={CLIP_SECONDS.max} step={0.5} value={clipSeconds} onChange={(event) => setClipSeconds(Number(event.target.value))} />
                 </div>
               )}
@@ -1156,6 +1232,38 @@ export function Openjutsu() {
               </div>
             </details>
           </section>
+          )}
+
+          {mode === "simple" && video && character && (
+            <section className="panel descriptions">
+              <h2><span>4</span> Descriptions <small>Optional</small></h2>
+              <p className="hint">
+                What H3 is told about the character and each clip. Empty fields are written by the visual describer during the run.
+                Show descriptions writes them now, without generating video, so you can correct them; it only fills empty fields.
+              </p>
+              <label>
+                <span>How the character looks</span>
+                <textarea rows={3} maxLength={2000} value={character.look ?? ""} placeholder="e.g. Black-and-white cat, white muzzle and chest, black patch over the left eye, green eyes."
+                  onChange={(event) => setCharacterLook(0, event.target.value)} />
+              </label>
+              {shots.map((shot, i) => (
+                <label key={shot.start}>
+                  <span>Clip {i + 1} <small>from {timecode((whole ? 0 : part.start) + shot.start)}</small></span>
+                  <textarea rows={2} maxLength={4000} value={shot.text} placeholder="What happens: place in the frame, movement, gaze, expression. Not how they look."
+                    onChange={(event) => setShotTexts({ ...shotTexts, [shotsKey]: shots.map((s, j) => (j === i ? { ...s, text: event.target.value } : s)) })} />
+                </label>
+              ))}
+              <p className="hint">
+                Clips overlap by up to 1.6 s. Hard cuts in the video can move the clip starts; Show descriptions finds the real ones.
+                Call the character &lt;Subject 1&gt;. Changing a text renders the video again from the first clip.
+              </p>
+              <div className="row">
+                <button className="secondary" disabled={!!describing || submitting || !shots.length} onClick={describe}>{describing ? "Describing…" : "Show descriptions"}</button>
+                {(described || character.look?.trim()) && !describing && <button className="link" onClick={() => { setCharacterLook(0, ""); setShotTexts({ ...shotTexts, [shotsKey]: shots.map((s) => ({ ...s, text: "" })) }); }}>Clear all</button>}
+              </div>
+              {describing && <p className="hint" role="status">{describing}</p>}
+              {describeError && <p className="error" role="alert">{describeError}</p>}
+            </section>
           )}
 
           <div className="go">

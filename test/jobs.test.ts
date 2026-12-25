@@ -221,3 +221,13 @@ test("visual describers are validated before upload and reach swaps and Find peo
     assert.doesNotMatch(workflow, /qwen3vl_8b_int8_convrot/);
   }
 });
+
+test("written descriptions and the face detail reach the submitted graph, and bad ones are refused", async () => {
+  const shots = JSON.stringify([{ start: 0, text: "They laugh." }, { start: 4.25, text: "" }]);
+  const job = await (await post({ ...SIMPLE, video: mp4(), picture: png(), no_lip_sync: "true", look: "Tabby cat.", shots, face_blur: "0.01" })).json();
+  const workflow = JSON.stringify(proxy.jobs.get(job.id)!.workflow);
+  for (const part of ["Tabby cat.", "[Shot 1] They laugh.", '"face_blur":0.01']) assert.ok(workflow.includes(part), part);
+  for (const bad of [{ shots: "{}" }, { shots: "[]" }, { shots: '[{"start":-1,"text":""}]' }, { shots: '[{"start":0}]' }, { face_blur: "0.3" }] as Record<string, string>[]) {
+    assert.equal((await post({ ...SIMPLE, video: mp4(), picture: png(), ...bad })).status, 400, JSON.stringify(bad));
+  }
+});

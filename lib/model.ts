@@ -1,7 +1,7 @@
 // Base model, LoRAs and steps, shared by every swap and edit workflow. Each export has one "H3 Diffusion Model" UNETLoader
 // feeding one "DMAD LoRA" LoraLoaderModelOnly; the LoRA list replaces that node with a chain (or removes it).
 import { nodeByTitle } from "./advanced.ts";
-import { isLink, suffixRunName, type ApiGraph } from "./simple.ts";
+import { isLink, suffixRunName, textHash, type ApiGraph } from "./simple.ts";
 
 export type Lora = { name: string; strength: number; speed?: boolean; enabled?: boolean };
 export const ACCELERATIONS = ["none", "spectrum"] as const;
@@ -82,9 +82,7 @@ export function applyModel(graph: ApiGraph, settings: ModelSettings) {
   ]);
   const key = componentKey(settings);
   if (key !== componentKey(DEFAULT_MODEL) && Object.values(graph).some((node) => node.class_type === "MiniMaxH3ChainPlanModern")) {
-    let hash = 14695981039346656037n;
-    for (const char of key) hash = BigInt.asUintN(64, (hash ^ BigInt(char.codePointAt(0)!)) * 1099511628211n);
-    suffixRunName(graph, "model_run_name", `_model${hash.toString(16)}`, "Run name for these model components");
+    suffixRunName(graph, "model_run_name", `_model${textHash(key)}`, "Run name for these model components");
   }
 
   if (settings.acceleration === "spectrum") {

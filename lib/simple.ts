@@ -60,6 +60,25 @@ export function setSection(graph: ApiGraph, video: string, section: Section) {
 
 export const DEFAULT_TARGET = "person";
 
+// Blur inside the faces H3 sees with No lip-sync, as a share of the face height; 0.05 is the export's.
+export const FACE_BLURS = [0.05, 0.02, 0.01] as const;
+export type FaceBlur = (typeof FACE_BLURS)[number];
+
+// A clip's own description and the second, within the part used, the clip starts at; "" leaves it to the describer.
+export type ShotText = { start: number; text: string };
+
+// The first person or animal word decides: "person riding a horse" is a person, "cat on a man's lap" a cat.
+const PERSON = "person|people|man|men|woman|women|boy|girl|guy|lady|human|child|children|kid";
+const ANIMAL = "animal|pet|creature|cat|kitten|kitty|dog|puppy|horse|pony|foal|donkey|cow|calf|bull|pig|piglet|sheep|lamb|goat|rabbit|bunny|hamster|guinea pig|"
+  + "mouse|rat|squirrel|fox|wolf|bear|panda|koala|lion|tiger|leopard|cheetah|panther|monkey|chimpanzee|gorilla|ape|elephant|giraffe|zebra|deer|camel|llama|alpaca|"
+  + "kangaroo|otter|raccoon|hedgehog|ferret|bird|parrot|chicken|hen|rooster|duck|goose|owl|eagle|penguin|fish|shark|dolphin|whale|seal|frog|turtle|tortoise|lizard|snake|dinosaur|dragon";
+const SUBJECT = new RegExp(`\\b(?:(${PERSON})|(${ANIMAL}))(?:e?s)?\\b`, "i");
+
+// The animal SAM's target names, "" for a person or a word not listed here.
+export function animalIn(target: string) {
+  return target.match(SUBJECT)?.[2]?.toLowerCase() ?? "";
+}
+
 export type SimpleSettings = {
   role: string; // who the character replaces, "" to let the describer name the main person
   resolution: Resolution;
@@ -70,6 +89,9 @@ export type SimpleSettings = {
   target: string; // what SAM tracks; the biggest one is replaced ("person", "cat", ...)
   seed: number;
   clipSeconds: number;
+  look?: string; // how the character looks, instead of the describer's sentence
+  shots?: ShotText[]; // every clip the page lists, with the ones left to the describer empty
+  faceBlur?: FaceBlur;
 };
 
 type MaskNodes = { target: string; hat: string[]; growMask: string; peopleMask: string };
@@ -77,12 +99,23 @@ type MaskNodes = { target: string; hat: string[]; growMask: string; peopleMask: 
 // Node ids in workflows/simple.api.json.
 export const NODES = {
   picture: "2",
+  shrinkPicture: "3",
+  describePicture: "4",
   video: "5",
   plan: "11",
+  describer: "13",
   target: "24",
   loopStart: "28",
+  current: "29",
+  motion: "32",
+  clipFrames: "34",
   peopleMask: "39",
+  mannequin: "41",
   growMask: "42",
+  clipShots: "43",
+  describeClip: "44",
+  fillShots: "45",
+  faces: "69",
   loopEnd: "66",
   final: "67",
   hat: ["47", "48", "49", "50", "51", "52"],
@@ -150,12 +183,60 @@ export function setMotionSize(graph: ApiGraph, size: MotionSize) {
   suffixRunName(graph, "motion_run_name", `_motion${size}`, "Run name for this motion reference size");
 }
 
+// FNV-1a, for run names.
+export function textHash(text: string) {
+  let hash = 14695981039346656037n;
+  for (const char of text) hash = BigInt.asUintN(64, (hash ^ BigInt(char.codePointAt(0)!)) * 1099511628211n);
+  return hash.toString(16);
+}
+
 // Settings the Swap Plan's run name does not know get their own run, so a rerun never resumes from clips made without them.
 export function suffixRunName(graph: ApiGraph, id: string, suffix: string, title: string) {
   const plans = Object.values(graph).filter((node) => node.class_type === "MiniMaxH3ChainPlanModern");
   if (plans.length !== 1) throw new Error(`Expected one Production Plan node in the workflow, found ${plans.length}.`);
   graph[id] = { class_type: "StringConcatenate", inputs: { string_a: plans[0].inputs.run_name, string_b: suffix, delimiter: "" }, _meta: { title } };
   plans[0].inputs.run_name = [id, 0];
+}
+
+const squash = (text: string) => text.replace(/\s+/g, " ").trim();
+
+// H3 Fill Shots keeps only lines that start with "[Shot", so a description becomes one line per shot.
+export function shotLines(text: string) {
+  const lines = squash(text).replace(/ ?\[shot (\d+)\] ?/gi, "\n[Shot $1] ").trim();
+  return lines.startsWith("[Shot ") ? lines : `[Shot 1] ${lines}`;
+}
+
+// Hard cuts move the real clips away from the starts the page worked out, so a clip takes the text of the nearest start.
+// ComfySwitchNode's inputs are lazy: the describer runs only for clips without a text.
+function setShotTexts(graph: ApiGraph, shots: ShotText[]) {
+  const sorted = [...shots].sort((a, b) => a.start - b.start);
+  const middle = (i: number) => ((sorted[i - 1].start + sorted[i].start) / 2).toFixed(3);
+  sorted.forEach(({ text }, i) => {
+    if (!text.trim()) return;
+    const from = i ? middle(i) : "0";
+    const to = i + 1 < sorted.length ? middle(i + 1) : "1000000";
+    const n = i + 1;
+    graph[`own_shot_${n}_here`] = { class_type: "ComfyMathExpression", inputs: { expression: `a >= ${from} and a < ${to}`, "values.a": [NODES.current, 10] }, _meta: { title: `Own description ${n}: is it this clip's?` } };
+    graph[`own_shot_${n}_text`] = { class_type: "PrimitiveStringMultiline", inputs: { value: shotLines(text) }, _meta: { title: `Own description ${n}` } };
+    graph[`own_shot_${n}`] = { class_type: "ComfySwitchNode", inputs: { switch: [`own_shot_${n}_here`, 2], on_false: graph[NODES.fillShots].inputs.shots, on_true: [`own_shot_${n}_text`, 0] }, _meta: { title: `Own description ${n} or the describer's` } };
+    graph[NODES.fillShots].inputs.shots = [`own_shot_${n}`, 0];
+  });
+}
+
+const ANIMAL_LOOK = "Describe the main animal or character in this picture for a casting sheet, in one sentence of about 40 words: species, coat colours and which part of the body has which colour, "
+  + "markings on the face, eye colour, build, and anything they wear. No preamble, no background.";
+
+// The describers are written for people: they would not say which patch of fur has which colour, and would tell H3 the source animal's coat.
+function setAnimal(graph: ApiGraph, animal: string) {
+  if (graph[NODES.describePicture]) graph[NODES.describePicture].inputs.prompt = ANIMAL_LOOK;
+  if (graph[NODES.faces]) graph[NODES.faces].inputs.text = `${animal} face`;
+  const shots = graph[NODES.clipShots].inputs;
+  graph.animal_shot_prompt = {
+    class_type: "StringReplace",
+    inputs: { string: shots.shot_prompt, find: "never mention gender,", replace: "never mention species, breed, coat or fur colour, markings, gender," },
+    _meta: { title: "Clip question for an animal" },
+  };
+  shots.shot_prompt = ["animal_shot_prompt", 0];
 }
 
 export function pruneSimple(source: ApiGraph, settings: SimpleSettings): ApiGraph {
@@ -166,7 +247,27 @@ export function pruneSimple(source: ApiGraph, settings: SimpleSettings): ApiGrap
   setResolution(graph, NODES.plan, NODES.video, settings.resolution);
   plan.seed = settings.seed;
   plan.clip_seconds = settings.clipSeconds;
-  plan.roles = settings.role.replace(/\s+/g, " ").trim();
+  plan.roles = squash(settings.role);
+
+  const look = squash(settings.look ?? "");
+  if (look) {
+    plan.picture_1_text = look;
+    delete graph[NODES.describePicture];
+    delete graph[NODES.shrinkPicture];
+  }
+  const animal = animalIn(settings.target);
+  if (animal) {
+    setAnimal(graph, animal);
+    // Blank would take the role from the describer's list of people, which names the source animal by its colour.
+    plan.roles ||= `the main ${animal}`;
+  }
+  const shots = settings.shots?.some((shot) => shot.text.trim()) ? settings.shots : [];
+  setShotTexts(graph, shots);
+  const faceBlur = settings.noLipSync ? settings.faceBlur ?? FACE_BLURS[0] : FACE_BLURS[0];
+  if (settings.noLipSync) graph[NODES.mannequin].inputs.face_blur = faceBlur;
+  if (look || animal || shots.length || faceBlur !== FACE_BLURS[0]) {
+    suffixRunName(graph, "own_run_name", `_own${textHash(JSON.stringify([look, animal, shots, faceBlur]))}`, "Run name for these descriptions");
+  }
   return graph;
 }
 

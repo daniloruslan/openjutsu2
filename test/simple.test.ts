@@ -1,16 +1,16 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { clipCount, clipStarts } from "../lib/clips.ts";
+import { clipCount, clipStarts, realClipSeconds } from "../lib/clips.ts";
 import { nodeDescriber } from "../lib/progress.ts";
-import { MASK_NODES, NODES, canvasSize, isLink, pruneMask, pruneSimple, setSection, type ApiGraph, type SimpleSettings } from "../lib/simple.ts";
+import { MASK_NODES, NODES, animalIn, canvasSize, isLink, pruneMask, pruneSimple, setSection, shotLines, type ApiGraph, type SimpleSettings } from "../lib/simple.ts";
 
 const isLinkTo = (g: ApiGraph, value: unknown, type: string) => Array.isArray(value) && g[value[0] as string]?.class_type === type;
 const load = (name: string): ApiGraph => JSON.parse(readFileSync(new URL(`../workflows/${name}.api.json`, import.meta.url), "utf8"));
 const graph = load("simple");
 const mask = load("mask");
 const HAT_TYPES = ["CLIPTextEncode", "SAM3_VideoTrack", "SAM3_TrackToMask", "GrowMaskWithBlur", "MaskComposite", "MaskComposite"];
-const settings = (hatFix: boolean, noLipSync = true): SimpleSettings => ({ role: " the  singer ", resolution: "480p", motion: 512, hatFix, noLipSync, margin: "loose", target: "cat", seed: 7, clipSeconds: 6 });
+const settings = (hatFix: boolean, noLipSync = true): SimpleSettings => ({ role: " the  singer ", resolution: "480p", motion: 512, hatFix, noLipSync, margin: "loose", target: "drummer", seed: 7, clipSeconds: 6 });
 const byClass = (g: ApiGraph, type: string) => Object.values(g).filter((node) => node.class_type === type);
 
 test("the node ids match the export", () => {
@@ -30,7 +30,7 @@ test("without hat fix the hat nodes go and the grow mask reads the people mask",
   const plan = pruned[NODES.plan].inputs;
   assert.deepEqual([plan.resolution, plan.seed, plan.clip_seconds, plan.roles], ["480p", 7, 6, "the singer"]);
   assert.equal(pruned[NODES.growMask].inputs.expand, 60);
-  assert.equal(pruned[NODES.target].inputs.text, "cat");
+  assert.equal(pruned[NODES.target].inputs.text, "drummer");
   assert.ok(graph[NODES.hat[0]], "the source graph is not modified");
 });
 
@@ -138,4 +138,89 @@ test("clips match clip_plan for a video without cuts: each is the longest that f
   // the last clip repeats only five frames: the clip before it had just 17 new frames
   assert.deepEqual(clipStarts(107 / 24, 3), [0, 17, 68]);
   assert.deepEqual(clipStarts(16, 6), [0, 102, 204, 306]);
+});
+
+const person = (extra: Partial<SimpleSettings> = {}): SimpleSettings => ({ ...settings(true), target: "person", ...extra });
+const ownRun = (g: ApiGraph) => g.own_run_name?.inputs.string_b;
+
+test("the node ids of the descriptions match the export", () => {
+  const types = { describePicture: "TextGenerate", describer: "CLIPLoader", current: "MiniMaxH3ChainCurrent", motion: "ImageScaleToMaxDimension", clipFrames: "ImageFromBatch",
+    mannequin: "H3GreyMannequins", clipShots: "H3ClipShots", describeClip: "TextGenerate", fillShots: "H3FillShots", faces: "CLIPTextEncode" } as const;
+  for (const [key, type] of Object.entries(types)) assert.equal(graph[NODES[key as keyof typeof types]].class_type, type, key);
+  assert.deepEqual([graph[NODES.faces].inputs.text, graph[NODES.mannequin].inputs.face_blur], ["face", 0.05]);
+});
+
+test("empty new fields leave the graph for a person as it was", () => {
+  const before = pruneSimple(graph, person());
+  assert.deepEqual(pruneSimple(graph, person({ look: "  ", shots: [{ start: 0, text: "" }, { start: 4.25, text: " " }], faceBlur: 0.05 })), before);
+  const changed = Object.keys(graph).filter((id) => JSON.stringify(graph[id]) !== JSON.stringify(before[id]));
+  assert.deepEqual(changed.sort(), [NODES.plan, NODES.growMask].sort());
+  assert.deepEqual(Object.keys(before), Object.keys(graph));
+});
+
+test("a written look replaces the photo's describer", () => {
+  const pruned = pruneSimple(graph, person({ look: " Black-and-white cat,\n green eyes. " }));
+  assert.equal(pruned[NODES.plan].inputs.picture_1_text, "Black-and-white cat, green eyes.");
+  assert.deepEqual([pruned[NODES.describePicture], pruned[NODES.shrinkPicture]], [undefined, undefined]);
+  assert.match(String(ownRun(pruned)), /^_own[0-9a-f]+$/);
+});
+
+test("written clip descriptions are picked by the clip's start and leave the rest to the describer", () => {
+  const pruned = pruneSimple(graph, person({ shots: [{ start: 0, text: "<Subject 1> laughs." }, { start: 4.25, text: "" }, { start: 8.5, text: "[Shot 1] They sit." }] }));
+  // What reaches H3 Fill Shots for a clip that starts at a, following the switches as ComfyUI does.
+  const textAt = (a: number) => {
+    let link = pruned[NODES.fillShots].inputs.shots as [string, number];
+    while (pruned[link[0]].class_type === "ComfySwitchNode") {
+      const { inputs } = pruned[link[0]];
+      const here = pruned[(inputs.switch as [string, number])[0]].inputs;
+      assert.equal((inputs.switch as [string, number])[1], 2);
+      assert.deepEqual(here["values.a"], [NODES.current, 10]);
+      const [, from, to] = String(here.expression).match(/^a >= ([\d.]+) and a < ([\d.]+)$/)!;
+      link = (a >= Number(from) && a < Number(to) ? inputs.on_true : inputs.on_false) as [string, number];
+    }
+    return pruned[link[0]].inputs.value ?? link[0];
+  };
+  assert.deepEqual([0, 2.1, 2.2, 4.25, 6.3, 6.4, 8.5, 500].map(textAt), [
+    "[Shot 1] <Subject 1> laughs.", "[Shot 1] <Subject 1> laughs.", NODES.describeClip, NODES.describeClip, NODES.describeClip, "[Shot 1] They sit.", "[Shot 1] They sit.", "[Shot 1] They sit.",
+  ]);
+});
+
+test("descriptions become one line per shot", () => {
+  assert.equal(shotLines("Wide shot.\nThey laugh."), "[Shot 1] Wide shot. They laugh.");
+  assert.equal(shotLines("[Shot 1] They sit.\n[shot 2] At 00:01.000, the camera cuts to a close-up."), "[Shot 1] They sit.\n[Shot 2] At 00:01.000, the camera cuts to a close-up.");
+});
+
+test("every new field changes the run name, and the same fields keep it", () => {
+  const variants: Partial<SimpleSettings>[] = [
+    { look: "A cat." }, { look: "A dog." }, { shots: [{ start: 0, text: "A" }] }, { shots: [{ start: 0, text: "B" }] }, { shots: [{ start: 1, text: "A" }] }, { faceBlur: 0.02 }, { faceBlur: 0.01 }, { target: "cat" }, { target: "dog" },
+  ];
+  const names = variants.map((extra) => ownRun(pruneSimple(graph, person(extra))));
+  assert.ok(names.every(Boolean));
+  assert.equal(new Set(names).size, variants.length);
+  assert.deepEqual(variants.map((extra) => ownRun(pruneSimple(graph, person(extra)))), names);
+  assert.equal(ownRun(pruneSimple(graph, person())), undefined);
+});
+
+test("an animal gets its own questions, face track and role", () => {
+  const pruned = pruneSimple(graph, person({ target: "Black and white Cat", role: "" }));
+  assert.match(String(pruned[NODES.describePicture].inputs.prompt), /species, coat colours.*markings on the face, eye colour/);
+  assert.equal(pruned[NODES.faces].inputs.text, "cat face");
+  assert.equal(pruned[NODES.plan].inputs.roles, "the main cat");
+  const link = pruned[NODES.clipShots].inputs.shot_prompt as [string, number];
+  assert.deepEqual([pruned[link[0]].class_type, pruned[link[0]].inputs.string], ["StringReplace", [NODES.plan, 4]]);
+  assert.match(String(pruned[link[0]].inputs.replace), /breed, coat or fur colour/);
+  assert.equal(pruneSimple(graph, person({ target: "cat", noLipSync: false }))[NODES.faces], undefined);
+});
+
+test("the first person or animal word in the target decides", () => {
+  assert.deepEqual(["person", "the drummer", "person riding a horse", "a man in a cat costume", "cats", "dog on a woman's lap", "Foxes", "catwalk"].map(animalIn), ["", "", "", "", "cat", "dog", "fox", ""]);
+});
+
+test("the face detail reaches the mannequin only with No lip-sync", () => {
+  assert.equal(pruneSimple(graph, person({ faceBlur: 0.01 }))[NODES.mannequin].inputs.face_blur, 0.01);
+  assert.deepEqual(pruneSimple(graph, person({ faceBlur: 0.01, noLipSync: false })), pruneSimple(graph, person({ noLipSync: false })));
+});
+
+test("the real clip length is the setting rounded down to 17n+5 frames", () => {
+  assert.deepEqual([3, 6].map((s) => realClipSeconds(s) * 24), [56, 141]);
 });

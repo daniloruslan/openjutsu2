@@ -5,7 +5,7 @@ import { POST } from "../app/api/setup/route.ts";
 import { DEFAULT_TONE } from "../lib/color.ts";
 import { JOB_KINDS } from "../lib/comfy.ts";
 import { DEFAULT_MODEL } from "../lib/model.ts";
-import { checkSetup, inspectSetup, setupGraph, type NodeRegistry, type SetupRequest } from "../lib/setup.ts";
+import { checkSetup, inspectSetup, packState, setupGraph, type NodeRegistry, type SetupRequest } from "../lib/setup.ts";
 import type { ApiGraph, SimpleSettings } from "../lib/simple.ts";
 
 const load = (kind: string): ApiGraph => JSON.parse(readFileSync(new URL(`../workflows/${kind}.api.json`, import.meta.url), "utf8"));
@@ -238,4 +238,40 @@ test("Find people checks the selected visual describer", () => {
   assert.deepEqual(inspectSetup(graph, registry).models, [{ name: "gemma.safetensors", folder: "text_encoders" }]);
   registry.CLIPLoader.input!.required!.clip_name = [["gemma.safetensors"]];
   assert.equal(inspectSetup(graph, registry).ok, true);
+});
+
+const SWAP_PACK = "https://github.com/D3voz/comfyui-h3-oneclick-swap";
+
+test("ComfyUI's log tells a pack that failed to load from one that is not installed", () => {
+  const failed = "Cannot import /c/custom_nodes/comfyui-h3-oneclick-swap module for custom nodes: No module named 'cv2'\n\nImport times for custom nodes:\n   0.0 seconds: /c/custom_nodes/ComfyUI-KJNodes\n   0.1 seconds (IMPORT FAILED): /c/custom_nodes/comfyui-h3-oneclick-swap\n";
+  assert.deepEqual(packState(SWAP_PACK, failed, null), { state: "failed", reason: "No module named 'cv2'" });
+  assert.deepEqual(packState("https://github.com/kijai/ComfyUI-KJNodes", failed, null), { state: "outdated" });
+  assert.deepEqual(packState("https://github.com/ltdrdata/ComfyUI-Impact-Pack", failed, null), { state: "missing" });
+  assert.deepEqual(packState(SWAP_PACK, "got prompt\n", null), {}, "the start-up lines are gone");
+  assert.deepEqual(packState(SWAP_PACK, "[INFO]    0.1 seconds (IMPORT FAILED): C:\\ComfyUI\\custom_nodes\\ComfyUI-H3-OneClick-Swap\n", null), { state: "failed" });
+});
+
+test("without the start-up log, ComfyUI-Manager's list of installed packs decides", () => {
+  const list = { "comfyui-kjnodes": { ver: "1", enabled: true }, renamed: { ver: "2", aux_id: "D3voz/comfyui-h3-oneclick-swap", enabled: false } };
+  assert.deepEqual(packState("https://github.com/kijai/ComfyUI-KJNodes", "", list), { state: "failed" });
+  assert.deepEqual(packState(SWAP_PACK, "", list), { state: "disabled" });
+  assert.deepEqual(packState("https://github.com/ltdrdata/ComfyUI-Impact-Pack", "", list), { state: "missing" });
+});
+
+test("the setup check reports the state of each pack and never needs it", async (t) => {
+  const graph = setupGraph(load("simple"), simple);
+  const registry = registryFor(graph);
+  for (const node of ["VHS_LoadVideo", "VHS_SelectEveryNthImage"]) delete registry[node];
+  let log: unknown = { entries: [{ m: "\u001b[32m[INFO]\u001b[0m \nImport times for custom nodes:\n" }, { m: "\u001b[32m[INFO]\u001b[0m    0.1 seconds (IMPORT FAILED): /c/custom_nodes/ComfyUI-VideoHelperSuite\u001b[0m\n" }] };
+  t.mock.method(globalThis, "fetch", async (url: string) => {
+    if (url.endsWith("/internal/logs/raw")) return Response.json(log);
+    if (url.endsWith("/customnode/installed")) return new Response("404", { status: 404 });
+    return Response.json(url.endsWith("/websocket_reconnect_fix") ? {} : registry);
+  });
+  const failed = await checkSetup(graph);
+  assert.deepEqual(failed.packs.map((p) => [p.name, p.state]), [["ComfyUI-VideoHelperSuite", "failed"]]);
+  assert.match(failed.error!, /fix the import error/);
+  log = { entries: [] };
+  const unknown = await checkSetup(graph);
+  assert.deepEqual([unknown.packs[0].state, /failed to load/.test(unknown.error!)], [undefined, true]);
 });

@@ -1,4 +1,4 @@
-import { apiAccess, HttpError, IMAGE_SIGNATURE, readFormData, StoredFile, VIDEO_SIGNATURE } from "../../../lib/http.ts";
+import { apiAccess, HttpError, readFormData, StoredFile } from "../../../lib/http.ts";
 import { NextResponse } from "next/server";
 import { listModels, submitAdvanced, submitColor, submitFace, submitFit, submitMask, submitMontage, submitObject, submitPeople, submitSimple } from "../../../lib/comfy.ts";
 import { TRACKS_FILE, type Label } from "../../../lib/montage.ts";
@@ -7,67 +7,10 @@ import { CHUNK_SECONDS, FACE_STYLES, type FaceSettings, type FaceStyle } from ".
 import { MAX_CHARACTERS } from "../../../lib/advanced.ts";
 import { checkAcceleration, MAX_LORAS, STEPS, STRENGTH, type Acceleration, type ModelFiles, type ModelSettings } from "../../../lib/model.ts";
 import { EDIT_MODES, OBJECT_MARGINS, parsePaint, parsePlacement, type EditMode, type ObjectMargin, type ObjectSettings } from "../../../lib/object.ts";
-import { CLIP_SECONDS, DEFAULT_TARGET, MARGINS, MAX_SEED, MIN_SECTION_SECONDS, MOTION_SIZES, RESOLUTIONS, CUSTOM_SIZE, type Margin, type MotionSize, type Preset, type Resolution, type Section, type SimpleSettings } from "../../../lib/simple.ts";
+import { FILE_CHECKS, parseDescriber, parseMask, parsePicture, parseResolution, parseRun, parseSection, parseSimple, parseVideo } from "../../../lib/form.ts";
+import { MAX_SEED } from "../../../lib/simple.ts";
 
 export const runtime = "nodejs";
-
-const FILE_CHECKS = {
-  video: { signature: VIDEO_SIGNATURE, error: "The source must be an MP4, MOV, MKV, WebM or AVI video." },
-  picture: { signature: IMAGE_SIGNATURE, error: "Photos must be PNG, JPEG or WebP images." },
-};
-
-function parseVideo(form: FormData) {
-  const video = form.get("video");
-  if (!(video instanceof StoredFile) || video.size === 0) throw new Error("Drop a source video.");
-  if (!video.type.startsWith("video/") && !/\.(mp4|mov|mkv|webm|avi)$/i.test(video.name)) throw new Error("The source must be a video file.");
-  return video;
-}
-
-// Without start and length the whole video is used.
-function parseSection(form: FormData): Section {
-  const start = Number(form.get("start") ?? 0);
-  const length = Number(form.get("length") ?? 0);
-  if (!Number.isFinite(start) || !(start >= 0)) throw new Error("The start of the part to use must be 0 s or later.");
-  if (!Number.isFinite(length) || !(length === 0 || length >= MIN_SECTION_SECONDS)) throw new Error(`The part to use must be at least ${MIN_SECTION_SECONDS} s long.`);
-  return { start, length };
-}
-
-function parseMask(form: FormData) {
-  const margin = String(form.get("margin") ?? "normal");
-  if (!Object.hasOwn(MARGINS, margin)) throw new Error("Choose a supported mask margin.");
-  const target = String(form.get("target") ?? "").replace(/\s+/g, " ").trim().slice(0, 100) || DEFAULT_TARGET;
-  return { hatFix: form.get("hat_fix") === "true", margin: margin as Margin, target };
-}
-
-function parsePicture(picture: FormDataEntryValue | null) {
-  if (!(picture instanceof StoredFile) || picture.size === 0) throw new Error("Add a character photo.");
-  if (!picture.type.startsWith("image/")) throw new Error("The character photo must be an image.");
-  return picture;
-}
-
-function parseResolution(form: FormData): Resolution {
-  const entry = String(form.get("resolution"));
-  const custom = entry.match(/^(\d+)x(\d+)$/);
-  const [width, height] = custom ? [custom[1], custom[2]].map((side) => Math.round(Number(side) / CUSTOM_SIZE.step) * CUSTOM_SIZE.step) : [0, 0];
-  if (custom ? !(Math.min(width, height) >= CUSTOM_SIZE.min && Math.max(width, height) <= CUSTOM_SIZE.max) : !RESOLUTIONS.includes(entry as Preset)) {
-    throw new Error(`Choose a resolution, or a custom size of ${CUSTOM_SIZE.min}-${CUSTOM_SIZE.max} px a side.`);
-  }
-  return custom ? { width, height } : entry as Preset;
-}
-
-function parseRun(form: FormData) {
-  const resolution = parseResolution(form);
-  const motion = Number(form.get("motion"));
-  if (!MOTION_SIZES.includes(motion as MotionSize)) throw new Error("Choose a supported motion reference size.");
-  const seed = Number(form.get("seed"));
-  if (!Number.isInteger(seed) || seed < 0 || seed > MAX_SEED) throw new Error(`Seed must be a whole number from 0 to ${MAX_SEED}.`);
-  const clipSeconds = Number(form.get("clip_seconds"));
-  if (!(clipSeconds >= CLIP_SECONDS.min && clipSeconds <= CLIP_SECONDS.max)) {
-    throw new Error(`Clip length must be ${CLIP_SECONDS.min}-${CLIP_SECONDS.max} s.`);
-  }
-
-  return { resolution, motion: motion as MotionSize, seed, clipSeconds };
-}
 
 function parseObject(form: FormData) {
   const mode = String(form.get("edit_mode"));
@@ -87,13 +30,6 @@ function parseObject(form: FormData) {
     ...(mode === "add" ? { placement: parsePlacement(form.get("placement")), action: String(form.get("action") ?? "").replace(/\s+/g, " ").trim().slice(0, 300) } : {}),
   };
   return { picture, settings };
-}
-
-function parseDescriber(form: FormData, available: ModelFiles) {
-  if (!form.has("describer")) return undefined;
-  const name = String(form.get("describer")).trim();
-  if (!available.textEncoders.includes(name)) throw new Error("Choose a visual describer ComfyUI has in models/text_encoders.");
-  return name;
 }
 
 function parseModel(form: FormData, available: ModelFiles): ModelSettings {
@@ -156,12 +92,6 @@ function parseColor(form: FormData): ColorSettings {
   }
   if (detail === null && tone === null) throw new Error("Turn on detail contrast, the tone mapper or both.");
   return { detail, tone };
-}
-
-function parseSimple(form: FormData) {
-  const picture = parsePicture(form.get("picture"));
-  const settings: SimpleSettings = { role: String(form.get("role") ?? "").slice(0, 200), noLipSync: form.get("no_lip_sync") === "true", ...parseRun(form), ...parseMask(form) };
-  return { picture, settings };
 }
 
 function parseAdvanced(form: FormData) {
